@@ -14,6 +14,10 @@ DART 재무제표 모니터링 스크립트
 
 import os, sys, time, logging, smtplib, requests
 import ssl
+import argparse
+import json
+import re
+from pathlib import Path
 from html import escape
 from report_archive import KST, archive_report, plain_message
 from datetime import datetime, timedelta
@@ -31,8 +35,8 @@ log = logging.getLogger(__name__)
 
 # ── 환경변수 ───────────────────────────────────────────────────────────────────
 DART_API_KEY     = os.environ["DART_API_KEY"]
-TELEGRAM_TOKEN   = os.environ["TELEGRAM_BOT_TOKEN"]
-TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+TELEGRAM_TOKEN   = os.getenv("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 SMTP_HOST        = os.getenv("SMTP_HOST") or "smtp.gmail.com"
 SMTP_PORT        = int(os.getenv("SMTP_PORT") or "587")
 SMTP_USER        = os.getenv("SMTP_USER", "")
@@ -61,12 +65,17 @@ for handler in logging.getLogger().handlers:
 
 BASE_URL = "https://opendart.fss.or.kr/api"
 
-# 공시 상세 유형코드 → (reprt_code, 보고서명, 연간여부)
+# 공시 목록의 A003은 1분기와 3분기 모두 포함한다. A004는 구법 결산서류.
 TARGET_REPORT_CODES = {
-    "A001": ("11011", "사업보고서",       True),   # 연간: 당기 vs 전기 연간
-    "A002": ("11012", "반기보고서",       False),  # 누적: 상반기 vs 전년 상반기
-    "A003": ("11013", "분기보고서(1분기)", False),  # 누적: 1Q vs 전년 1Q
-    "A004": ("11014", "분기보고서(3분기)", False),  # 누적: 9M vs 전년 9M
+    "A001": ("11011",),
+    "A002": ("11012",),
+    "A003": ("11013", "11014"),
+}
+REPORT_NAMES = {
+    "11011": "사업보고서",
+    "11012": "반기보고서",
+    "11013": "분기보고서(1분기)",
+    "11014": "분기보고서(3분기)",
 }
 
 # 손익계산서(IS) 또는 포괄손익계산서(CIS) 계정 ID
@@ -94,7 +103,7 @@ def dart_get(endpoint: str, params: dict, retries: int = 3) -> dict | None:
             res = requests.get(url, params=params, timeout=30)
             res.raise_for_status()
             data = res.json()
-            if data.get("status") == "000":
+            if data.get("status") in ("000", "013"):
                 return data
             log.warning("DART 오류 [%s] %s", data.get("status"), data.get("message"))
             if data.get("status") == "020":   # API 한도 초과
@@ -107,76 +116,96 @@ def dart_get(endpoint: str, params: dict, retries: int = 3) -> dict | None:
 
 # ── 공시 목록 조회 ─────────────────────────────────────────────────────────────
 
-def get_recent_disclosures() -> tuple[list[dict], str]:
-    """
-    가장 최근 영업일(최대 7일 이전)에 공시된 보고서 목록 반환
-    주말·공휴일 자동 대응
-    """
+def get_recent_disclosures(target_date: str | None = None) -> tuple[list[dict], str]:
+    """기본: 최근 공시일. 날짜 지정 시 해당 접수일만 조회(과거 검증용)."""
     today = datetime.now(KST)
-    for days_back in range(1, 8):
-        target_date = today - timedelta(days=days_back)
-        date_str = target_date.strftime("%Y%m%d")
+    dates = [target_date] if target_date else [
+        (today - timedelta(days=n)).strftime("%Y%m%d") for n in range(1, 8)
+    ]
+    for date_str in dates:
         disclosures = []
-
-        for pblntf_detail_ty, (reprt_code, reprt_name, is_annual) in TARGET_REPORT_CODES.items():
+        for detail_type in TARGET_REPORT_CODES:
             page = 1
             while True:
                 data = dart_get("list", {
-                    "bgn_de": date_str,
-                    "end_de": date_str,
-                    "pblntf_detail_ty": pblntf_detail_ty,
-                    "page_no": str(page),
-                    "page_count": "100",
+                    "bgn_de": date_str, "end_de": date_str,
+                    "pblntf_detail_ty": detail_type,
+                    "page_no": str(page), "page_count": "100",
                 })
-                if not data or "list" not in data:
+                if data is None:
+                    # API 오류를 공시 없음으로 처리하여 이전 날짜로 넘어가지 않는다.
+                    raise RuntimeError(f"DART 공시 목록 조회 실패: {date_str} {detail_type}")
+                if data.get("status") == "013":
                     break
+                if "list" not in data:
+                    raise RuntimeError(f"DART 공시 목록 응답 누락: {date_str} {detail_type}")
                 for item in data["list"]:
                     stock_code = item.get("stock_code", "").strip()
-                    if not stock_code:   # 비상장사 제외
+                    if not stock_code:
                         continue
                     disclosures.append({
-                        "corp_code":  item["corp_code"],
-                        "corp_name":  item["corp_name"],
-                        "stock_code": stock_code,
-                        "reprt_code": reprt_code,
-                        "reprt_name": reprt_name,
-                        "is_annual":  is_annual,
-                        "rcept_dt":   item.get("rcept_dt", date_str),
-                        "bsns_year":  item.get("rcept_dt", date_str)[:4],
+                        "corp_code": item["corp_code"],
+                        "corp_name": item["corp_name"], "stock_code": stock_code,
+                        "detail_type": detail_type,
+                        "report_nm": item.get("report_nm", ""),
+                        "rcept_no": item.get("rcept_no", ""),
+                        "rcept_dt": item.get("rcept_dt", date_str),
                     })
-                total = int(data.get("total_count", 0))
-                if page * 100 >= total:
+                if page * 100 >= int(data.get("total_count", 0)):
                     break
                 page += 1
-
         if disclosures:
             log.info("%s 공시 %d건 발견 (상장사)", date_str, len(disclosures))
             return disclosures, date_str
-
-        log.info("%s 공시 없음, 이전 날 탐색 중...", date_str)
-
-    log.warning("최근 7일간 공시 없음")
-    return [], ""
+        log.info("%s 공시 없음", date_str)
+    return [], target_date or ""
 
 
-# ── 재무 데이터 수집 ───────────────────────────────────────────────────────────
+def report_period(report_nm: str) -> tuple[int, int] | None:
+    """정정 접두어 포함 보고서명 끝의 회계기간(YYYY.MM)을 추출."""
+    match = re.search(r"\((\d{4})\.(0[1-9]|1[0-2])\)\s*$", report_nm)
+    return (int(match[1]), int(match[2])) if match else None
 
-def fetch_financials(corp_code: str, bsns_year: str, reprt_code: str) -> tuple[dict | None, str]:
+
+def fetch_financials(disclosure: dict) -> tuple[dict | None, str, str, str]:
+    """공시 접수번호와 재무 API 응답의 접수번호가 같은 경우만 채택.
+
+    비12월 결산 및 지연/정정공시 때문에 접수일 연도를 사업연도로 가정하지 않는다.
+    보고서명에 기재된 종료연도와 인접 연도는 후보일 뿐, 증거는 응답의 동일 접수번호다.
     """
-    연결재무제표(CFS) 우선 조회.
-    연결이 없는 기업(자회사 없음)이면 별도재무제표(OFS) 사용.
-    사용된 재무제표 구분(fs_div)도 함께 반환.
-    """
+    period = report_period(disclosure["report_nm"])
+    receipt = disclosure["rcept_no"]
+    if period is None or not re.fullmatch(r"\d{14}", receipt):
+        return None, "", "", ""
+    year, month = period
+    codes = TARGET_REPORT_CODES[disclosure["detail_type"]]
+    # 일반적인 12월 결산사의 조회 순서만 최적화. 분기 판정은 응답 검증으로 수행.
+    if codes == ("11013", "11014") and month == 9:
+        codes = tuple(reversed(codes))
     for fs_div in ("CFS", "OFS"):
-        data = dart_get("fnlttSinglAcntAll", {
-            "corp_code": corp_code,
-            "bsns_year": bsns_year,
-            "reprt_code": reprt_code,
-            "fs_div": fs_div,
-        })
-        if data and data.get("list"):
-            return data, fs_div
-    return None, ""
+        for candidate_year in (str(year), str(year - 1), str(year + 1)):
+            for code in codes:
+                data = dart_get("fnlttSinglAcntAll", {
+                    "corp_code": disclosure["corp_code"], "bsns_year": candidate_year,
+                    "reprt_code": code, "fs_div": fs_div,
+                })
+                if data is None:
+                    raise RuntimeError(f"DART 재무 조회 실패: {receipt} {candidate_year}/{code}/{fs_div}")
+                if data.get("status") == "013":
+                    continue
+                rows = data.get("list")
+                if not rows:
+                    raise RuntimeError(f"DART 재무 응답 누락: {receipt} {candidate_year}/{code}/{fs_div}")
+                # 다른 접수번호(예: 다른 분기 또는 이후 정정분)를 후보로 사용하지 않는다.
+                if all(
+                    str(row.get("rcept_no", "")) == receipt
+                    and str(row.get("corp_code", "")) == disclosure["corp_code"]
+                    and str(row.get("reprt_code", "")) == code
+                    and str(row.get("bsns_year", "")) == candidate_year
+                    for row in rows
+                ):
+                    return data, fs_div, candidate_year, code
+    return None, "", "", ""
 
 
 def _to_int(value: str) -> int | None:
@@ -202,7 +231,7 @@ def parse_financials(data: dict, is_annual: bool) -> dict:
     - 분기/반기(is_annual=False):
         당기  = thstrm_add_amount   (당기 누적, e.g. 1Q·반기·9M)
         전년  = frmtrm_add_amount   (전년 동기 누적)
-        * frmtrm_add_amount가 없으면 frmtrm_q_amount(단일분기 전년값) 로 대체
+        * 누적금액 미제공 시 비교 불가(3개월 실적으로 대체하지 않음)
     """
     result = {}
     if not data:
@@ -229,9 +258,6 @@ def parse_financials(data: dict, is_annual: bool) -> dict:
             else:
                 cur  = _to_int(item.get("thstrm_add_amount", ""))
                 prev = _to_int(item.get("frmtrm_add_amount", ""))
-                # frmtrm_add_amount 없으면 frmtrm_q_amount(전년 동일 분기 단독) 대체
-                if prev is None:
-                    prev = _to_int(item.get("frmtrm_q_amount", ""))
 
             if cur is not None:   # 당기값이 있어야 유효
                 result[f"{label}_당기"] = cur
@@ -260,16 +286,16 @@ def growth(cur, prev) -> float | None:
 
 # ── 메인 수집 ──────────────────────────────────────────────────────────────────
 
-def collect_data() -> tuple[pd.DataFrame, str, int]:
-    disclosures, base_date = get_recent_disclosures()
+def collect_data(target_date: str | None = None) -> tuple[pd.DataFrame, str, int]:
+    disclosures, base_date = get_recent_disclosures(target_date)
     if not disclosures:
-        return pd.DataFrame(), "", 0
+        return pd.DataFrame(), base_date, 0
 
     # 중복 제거 (재공시 등)
     seen, unique = set(), []
     for d in disclosures:
-        key = (d["corp_code"], d["reprt_code"])
-        if key not in seen:
+        key = (d["corp_code"], d["rcept_no"]) if d["rcept_no"] else None
+        if key is None or key not in seen:
             seen.add(key)
             unique.append(d)
 
@@ -277,31 +303,42 @@ def collect_data() -> tuple[pd.DataFrame, str, int]:
     log.info("중복 제거 후 조회 대상: %d개", total_count)
 
     records = []
+    audit = []
     for i, disc in enumerate(unique):
-        corp_name  = disc["corp_name"]
+        corp_name = disc["corp_name"]
         stock_code = disc["stock_code"]
-        reprt_name = disc["reprt_name"]
-        is_annual  = disc["is_annual"]
-
-        log.info("[%d/%d] %s (%s) - %s", i + 1, total_count, corp_name, stock_code, reprt_name)
-
-        data, fs_div = fetch_financials(disc["corp_code"], disc["bsns_year"], disc["reprt_code"])
+        entry = {
+            "기업명": corp_name, "종목코드": stock_code,
+            "공시명": disc["report_nm"], "접수번호": disc["rcept_no"],
+            "접수일": disc["rcept_dt"], "사업연도": "", "재무보고서코드": "",
+            "재무제표": "", "판정": "", "사유": "",
+        }
+        audit.append(entry)
+        log.info("[%d/%d] %s (%s) - %s 접수번호=%s", i + 1, total_count,
+                 corp_name, stock_code, disc["report_nm"], disc["rcept_no"])
+        data, fs_div, bsns_year, reprt_code = fetch_financials(disc)
+        if data is None:
+            entry.update({"판정": "검토 필요", "사유": "기간/접수번호를 확인할 수 있는 재무제표 없음"})
+            log.warning("  → 검토 필요: 재무 신고 동일성 미확인")
+            continue
+        reprt_name = REPORT_NAMES[reprt_code]
+        is_annual = reprt_code == "11011"
+        entry.update({"사업연도": bsns_year, "재무보고서코드": reprt_code, "재무제표": fs_div})
         fin = parse_financials(data, is_annual)
-
-        if not fin:
-            log.info("  → 재무 데이터 없음")
+        missing = [label for label in ACCOUNT_MAP
+                   if fin.get(f"{label}_당기") is None or fin.get(f"{label}_전년동기") is None]
+        if missing:
+            entry.update({"판정": "검토 필요", "사유": "동일 기준 금액 누락: " + ", ".join(missing)})
+            log.warning("  → 검토 필요: 동일 기준 금액 누락 %s", ", ".join(missing))
             continue
 
-        found = {label: f"{label}_당기" in fin for label in ACCOUNT_MAP}
-        log.info("  → 추출: %s | 재무제표: %s",
-                 " / ".join(f"{k}={'✅' if v else '❌'}" for k, v in found.items()), fs_div)
-
         if is_all_increasing(fin):
+            entry["판정"] = "조건 충족"
             records.append({
                 "종목코드":          stock_code,
                 "기업명":            corp_name,
                 "보고서유형":        reprt_name,
-                "기준연도":          disc["bsns_year"],
+                "기준연도":          bsns_year,
                 "재무제표구분":      "연결" if fs_div == "CFS" else "별도",
                 "비교기준":          "전년동기(누적)" if not is_annual else "전기(연간)",
                 "매출액_당기":       fin.get("매출액_당기"),
@@ -316,11 +353,13 @@ def collect_data() -> tuple[pd.DataFrame, str, int]:
             })
             log.info("  → ✅ 조건 충족!")
         else:
+            entry["판정"] = "조건 미충족"
             log.info("  → 조건 미충족")
 
         time.sleep(0.3)
 
     df = pd.DataFrame(records)
+    df.attrs["audit"] = audit
     log.info("최종 조건 충족: %d개 / %d개", len(df), total_count)
     return df, base_date, total_count
 
@@ -434,6 +473,16 @@ def save_excel(df: pd.DataFrame, filepath: str, base_date: str):
         for ci in range(1, 7):
             ws2.cell(row=ri, column=ci).border = BD
 
+    audit = df.attrs.get("audit", [])
+    if audit:
+        ws3 = wb.create_sheet("조회 검증")
+        ws3.append(list(audit[0]))
+        for entry in audit:
+            ws3.append(list(entry.values()))
+        ws3.freeze_panes = "A2"
+        ws3.auto_filter.ref = ws3.dimensions
+        for column, width in enumerate([24, 12, 48, 20, 16, 12, 16, 12, 18, 45], 1):
+            ws3.column_dimensions[get_column_letter(column)].width = width
     wb.save(filepath)
     log.info("엑셀 저장 완료: %s", filepath)
 
@@ -504,7 +553,7 @@ def build_message(df: pd.DataFrame, base_date: str, total_count: int) -> str:
     lines = [
         "📊 <b>DART 재무성장 기업 모니터링</b>",
         f"📅 공시일: {date_fmt}",
-        f"🔍 공시 기업: {total_count}개 → 조건 충족: <b>{len(df)}개</b>",
+        f"🔍 조회 공시: {total_count}건 → 조건 충족: <b>{len(df)}건</b>",
         f"📌 기준: 전년 동기(누적) 대비 매출·영업이익·순이익 모두 증가",
         f"📋 재무제표: 연결 우선, 없으면 별도",
         "",
@@ -538,13 +587,17 @@ def main():
             message = (
                 f"📊 <b>DART 모니터링 결과</b>\n"
                 f"📅 {run_day.strftime('%Y-%m-%d')}\n\n"
-                f"공시된 보고서 중 조건을 충족하는 기업이 없습니다."
+                f"검증된 공시 중 조건을 충족하는 기업이 없습니다."
             )
             attachment = None
         else:
             save_excel(df, excel_path, base_date)
             message = build_message(df, base_date, total_count)
             attachment = excel_path
+
+        pending = sum(row["판정"] == "검토 필요" for row in df.attrs.get("audit", []))
+        if pending:
+            message += f"\n⚠️ 기간 또는 비교 금액 미확인으로 검토 필요: {pending}건 (성장 판정 제외)."
 
         # Each destination is attempted even when another destination fails.
         operations = [
@@ -577,5 +630,46 @@ def main():
         sys.exit(1)
 
 
+def dry_run(target_date: str, output_dir: Path) -> None:
+    """로컬 파일만 생성; 메일, 텔레그램, reports/ 아카이브, Pages 불사용."""
+    if not re.fullmatch(r"\d{8}", target_date):
+        raise ValueError("날짜는 YYYYMMDD 형식이어야 합니다")
+    datetime.strptime(target_date, "%Y%m%d")
+    json_path = output_dir / f"review_{target_date}.json"
+    xlsx_path = output_dir / f"review_{target_date}.xlsx"
+    if json_path.exists() or xlsx_path.exists():
+        raise FileExistsError("검증 결과가 이미 있습니다. 새 출력 폴더를 지정하세요.")
+    df, base_date, total_count = collect_data(target_date)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    result = {
+        "base_date": base_date, "total_count": total_count,
+        "matched_count": len(df), "audit": df.attrs.get("audit", []),
+        "records": json.loads(df.to_json(orient="records", force_ascii=False)),
+    }
+    json_path.write_text(
+        json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    if not df.empty:
+        save_excel(df, str(xlsx_path), base_date)
+    log.info("검증용 로컬 결과 저장: %s", output_dir)
+
+
+def cli(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--date", help="정확한 공시 접수일 YYYYMMDD")
+    parser.add_argument("--output-dir", type=Path)
+    args = parser.parse_args(argv)
+    if args.dry_run:
+        if not args.date or not args.output_dir:
+            parser.error("--dry-run에는 --date와 --output-dir 필요")
+        dry_run(args.date, args.output_dir)
+    else:
+        if args.date or args.output_dir:
+            parser.error("--date/--output-dir은 --dry-run에서만 사용")
+        if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+            parser.error("운영 실행에는 Telegram 환경변수 필요")
+        main()
+
+
 if __name__ == "__main__":
-    main()
+    cli()
